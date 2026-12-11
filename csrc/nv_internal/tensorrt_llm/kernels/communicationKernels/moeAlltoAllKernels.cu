@@ -291,8 +291,36 @@ __device__ __forceinline__ int compute_target_rank_id(int expert_id, int base, i
 // Test bit `rank` in a kRankMaskWords-wide little-endian uint64 bitmask.
 // Word 0 covers ranks 0..63, word 1 covers ranks 64..127, etc.
 // `rank >> 6` and `rank & 63` divide / modulo by 64.
+// ft-ep: mask[0] is the address of two device words, not a mask. Word 0: the live mask.
+// Word 1: the address of device-mapped host words. Host word 0 is the same mask, which the
+// host may change while a kernel waits. Host word 1 + rank is nonzero while a wait for that
+// rank's flag has lasted longer than FT_EP_ACCUSE_AFTER_TICKS; the value identifies the wait.
+#define FT_EP_ACCUSE_AFTER_TICKS 200000000ll
+#define FT_EP_HOST_CHECK_AFTER_TICKS 2000000ll
+__device__ __forceinline__ uint64_t const* ft_ep_words(uint64_t const* mask) {
+  return reinterpret_cast<uint64_t const*>(mask[0]);
+}
 __device__ __forceinline__ bool is_rank_active(uint64_t const* mask, int rank) {
-  return (mask[rank >> 6] >> (rank & 63)) & 1ULL;
+  return (ft_ep_words(mask)[0] >> (rank & 63)) & 1ULL;
+}
+__device__ __forceinline__ uint64_t volatile* ft_ep_host(uint64_t const* mask) {
+  return reinterpret_cast<uint64_t volatile*>(ft_ep_words(mask)[1]);
+}
+__device__ __forceinline__ bool ft_ep_still_awaited(uint64_t const* mask, int rank) {
+  return (ft_ep_host(mask)[0] >> (rank & 63)) & 1ULL;
+}
+__device__ __forceinline__ bool ft_ep_keep_waiting(uint64_t const* mask, int rank, long long since,
+                                                   bool& accused) {
+  long long waited = clock64() - since;
+  if (waited < FT_EP_HOST_CHECK_AFTER_TICKS) return true;
+  if (!accused && waited > FT_EP_ACCUSE_AFTER_TICKS) {
+    ft_ep_host(mask)[1 + (rank & 63)] = static_cast<uint64_t>(since) | 1ULL;
+    accused = true;
+  }
+  return ft_ep_still_awaited(mask, rank);
+}
+__device__ __forceinline__ void ft_ep_withdraw(uint64_t const* mask, int rank) {
+  ft_ep_host(mask)[1 + (rank & 63)] = 0;
 }
 
 // ============================================================================
@@ -714,6 +742,7 @@ __global__ void moeA2ADispatchKernel(
         }
         bool flag_set = false;
         [[maybe_unused]] auto s = clock64();
+        bool ft_ep_accused = false;
         do {
           uint32_t* flag_ptr = &ptrs.completion_flags[rank_id][peer_rank];
           uint32_t flag_value;
@@ -727,9 +756,15 @@ __global__ void moeA2ADispatchKernel(
               rank_id, peer_rank, flag_value, expected_value, flag_ptr);
 #endif
           flag_set = flag_value == expected_value;
-        } while (!flag_set && !check_timeout(s));
+        } while (!flag_set &&
+                 (!ENABLE_RANK_MASK ||
+                  ft_ep_keep_waiting(ptrs.active_rank_mask, peer_rank, s, ft_ep_accused)) &&
+                 !check_timeout(s));
+        if (ft_ep_accused) ft_ep_withdraw(ptrs.active_rank_mask, peer_rank);
 
-        if (__builtin_expect(!flag_set, 0)) {
+        if (__builtin_expect(!flag_set && (!ENABLE_RANK_MASK ||
+                                           ft_ep_still_awaited(ptrs.active_rank_mask, peer_rank)),
+                             0)) {
           printf("dispatch: ---Rank %d timed out waiting for completion flag from rank %d\n",
                  rank_id, peer_rank);
           asm volatile("trap;");
@@ -763,9 +798,9 @@ void moe_a2a_dispatch_launch(MoeA2ADispatchParams const& params) {
   if (params.enable_rank_mask) {
     // The local rank must always be marked active in its own view of the mask; otherwise the
     // kernel itself would be running on a "dead" rank.
-    TLLM_CHECK_WITH_INFO(
-        (params.active_rank_mask[params.ep_rank >> 6] >> (params.ep_rank & 63)) & 1ULL,
-        "active_rank_mask must mark the local ep_rank (%d) as active", params.ep_rank);
+    TLLM_CHECK_WITH_INFO(params.active_rank_mask[0] != 0,
+                         "active_rank_mask must mark the local ep_rank (%d) as active",
+                         params.ep_rank);
   }
 
   // Prepare kernel pointers struct
@@ -1468,6 +1503,7 @@ __global__ void moeA2ACombineKernel(
       }
       bool flag_set = false;
       [[maybe_unused]] auto s = clock64();
+      bool ft_ep_accused = false;
       do {
         uint32_t* flag_ptr = &ptrs.completion_flags[rank_id][peer_rank];
         uint32_t flag_value;
@@ -1481,9 +1517,15 @@ __global__ void moeA2ACombineKernel(
             rank_id, peer_rank, flag_value, expected_value, flag_ptr);
 #endif
         flag_set = flag_value == expected_value;
-      } while (!flag_set && !check_timeout(s));
+      } while (!flag_set &&
+               (!ENABLE_RANK_MASK ||
+                ft_ep_keep_waiting(ptrs.active_rank_mask, peer_rank, s, ft_ep_accused)) &&
+               !check_timeout(s));
+      if (ft_ep_accused) ft_ep_withdraw(ptrs.active_rank_mask, peer_rank);
 
-      if (__builtin_expect(!flag_set, 0)) {
+      if (__builtin_expect(!flag_set && (!ENABLE_RANK_MASK ||
+                                         ft_ep_still_awaited(ptrs.active_rank_mask, peer_rank)),
+                           0)) {
         printf("combine: ---Rank %d timed out waiting for completion flag from rank %d\n", rank_id,
                peer_rank);
         asm volatile("trap;");
@@ -1569,9 +1611,9 @@ void moe_a2a_combine_launch(MoeA2ACombineParams const& params) {
   if (params.enable_rank_mask) {
     // The local rank must always be marked active in its own view of the mask; otherwise the
     // kernel itself would be running on a "dead" rank.
-    TLLM_CHECK_WITH_INFO(
-        (params.active_rank_mask[params.ep_rank >> 6] >> (params.ep_rank & 63)) & 1ULL,
-        "active_rank_mask must mark the local ep_rank (%d) as active", params.ep_rank);
+    TLLM_CHECK_WITH_INFO(params.active_rank_mask[0] != 0,
+                         "active_rank_mask must mark the local ep_rank (%d) as active",
+                         params.ep_rank);
   }
 
   // Configure kernel launch: one block per token

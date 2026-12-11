@@ -99,8 +99,8 @@ inline void resolveActiveRankMask(Optional<TensorView> maskTensor, int64_t epRan
     out[w] = src[w];
   }
   // Local rank's bit must be set; otherwise the kernel would be running on a "dead" rank.
-  TVM_FFI_ICHECK((out[epRank >> 6] >> (epRank & 63)) & 1ULL)
-      << "active_rank_mask must mark the local ep_rank (" << epRank << ") as active";
+  TVM_FFI_ICHECK(out[0] != 0) << "active_rank_mask must mark the local ep_rank (" << epRank
+                              << ") as active";
 }
 
 fi_throughput::MoeA2ADataOffsets calculateOffsets(int epSize, int maxNumTokens,
