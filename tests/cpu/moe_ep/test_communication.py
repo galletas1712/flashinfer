@@ -1190,7 +1190,9 @@ def test_nvlink_one_sided_payload_plumbing(fake_one_sided) -> None:
 
 
 @pytest.mark.cpu_only
-def test_nvlink_one_sided_rank_mask(fake_one_sided) -> None:
+def test_nvlink_one_sided_rank_mask(fake_one_sided, monkeypatch) -> None:
+    from types import SimpleNamespace
+
     comm = _one_sided(enable_rank_mask=True)
     mask = comm.active_rank_mask([0, 1, 255 % comm.ep_size])
     assert mask.dtype == torch.uint64 and mask.tolist() == [3, 0, 0, 0]
@@ -1202,6 +1204,20 @@ def test_nvlink_one_sided_rank_mask(fake_one_sided) -> None:
             torch.tensor([[0, 3], [1, 2]]),
             active_rank_mask=mask,
         )
+
+    # A captured graph replays the words of a CPU mask, but reads a CUDA mask.
+    hidden = torch.ones(2, 8, dtype=torch.bfloat16)
+    ids = torch.tensor([[0, 3], [1, 2]])
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    with pytest.raises(RuntimeError, match="CUDA active_rank_mask"):
+        comm.dispatch(hidden, ids, active_rank_mask=mask)
+    device_mask = SimpleNamespace(is_cuda=True)  # stands in for mask.cuda()
+    comm.dispatch(hidden, ids, active_rank_mask=device_mask)
+    assert fake_one_sided.module.calls["dispatch"][3][-3] is device_mask
+    with pytest.raises(RuntimeError, match="CUDA active_rank_mask"):
+        comm.combine(torch.zeros(6, 8, dtype=torch.bfloat16), active_rank_mask=mask)
+    comm.combine(torch.zeros(6, 8, dtype=torch.bfloat16), active_rank_mask=device_mask)
+    assert fake_one_sided.module.calls["combine"][13] is device_mask
 
 
 @pytest.mark.cpu_only

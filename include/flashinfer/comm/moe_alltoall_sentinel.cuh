@@ -169,6 +169,8 @@ struct DispatchParams {
   int blocks_per_token;
   int32_t invalid_expert_id;
   uint64_t active_rank_mask;  // bit r: rank r takes part (rank-mask kernels only)
+  // If set, the kernel reads the mask from this device word as it runs, not active_rank_mask.
+  uint64_t const* active_rank_mask_device;
   int64_t timeout_cycles;
 };
 
@@ -189,6 +191,7 @@ struct CombineParams {
   int row_vectors;  // 16-byte vectors per bf16 row
   int blocks_per_token;
   uint64_t active_rank_mask;
+  uint64_t const* active_rank_mask_device;
   int64_t timeout_cycles;
 };
 
@@ -271,12 +274,17 @@ __device__ __forceinline__ uint32_t poll_until_arrived(uint32_t pending, uint32_
   __trap();
 }
 
-// The rank mask is passed by value, as the fence kernels' is. Nothing is stored to or polled
-// from a masked rank; a route to it is dropped like a repeated one.
+// The rank mask is passed by value or read from device memory, as the fence kernels' is.
+template <typename Params>
+__device__ __forceinline__ uint64_t active_rank_mask(Params const& p) {
+  return p.active_rank_mask_device != nullptr ? *p.active_rank_mask_device : p.active_rank_mask;
+}
+
+// Nothing is stored to or polled from a masked rank; a route to it is dropped like a repeated one.
 template <bool ENABLE_RANK_MASK>
-__device__ __forceinline__ bool is_rank_alive(uint64_t active_rank_mask, int rank) {
+__device__ __forceinline__ bool is_rank_alive(DispatchParams const& p, int rank) {
   if constexpr (ENABLE_RANK_MASK) {
-    return (active_rank_mask >> rank) & 1ull;
+    return (active_rank_mask(p) >> rank) & 1ull;
   } else {
     return true;
   }
@@ -378,8 +386,8 @@ __device__ __forceinline__ uint64_t route_token(DispatchParams const& p, int tok
   uint32_t const high_ranks = __reduce_or_sync(0xFFFFFFFFu, rank >= 32 ? 1u << (rank - 32) : 0u);
   uint64_t target_mask = static_cast<uint64_t>(low_ranks) | static_cast<uint64_t>(high_ranks) << 32;
   if constexpr (ENABLE_RANK_MASK) {
-    target_mask &= p.active_rank_mask;
-    if (target_rank >= 0 && !is_rank_alive<true>(p.active_rank_mask, target_rank)) target_rank = -1;
+    target_mask &= active_rank_mask(p);
+    if (target_rank >= 0 && !is_rank_alive<true>(p, target_rank)) target_rank = -1;
   }
   uint32_t const invalid_id = static_cast<uint32_t>(p.invalid_expert_id);
   if (lane < 4 * topk_row_vectors(TOP_K_CAPACITY))
@@ -493,7 +501,7 @@ __device__ __forceinline__ void push_ids_and_weights(DispatchParams const& p, in
         store_topk_words(p.recv_topk_weights + recv_row * top_k, top_k, vec, s_weights_row[vec]);
       continue;
     }
-    if (!is_rank_alive<ENABLE_RANK_MASK>(p.active_rank_mask, peer)) continue;
+    if (!is_rank_alive<ENABLE_RANK_MASK>(p, peer)) continue;
     uint8_t* const peer_workspace = p.rank_workspaces[peer] + offset + vec * 16;
     store_volatile(peer_workspace + p.landing.ids_offset + ids_set_offset, ids);
     if (sends_weights)
@@ -540,7 +548,7 @@ __device__ __forceinline__ void poll_ids_rows(DispatchParams const& p, int top_k
     int const item = threadIdx.x + i * kNumThreads;
     int const source = item / ids_row_vectors;
     if (item >= num_items || source == p.ep_rank) continue;
-    if (!is_rank_alive<ENABLE_RANK_MASK>(p.active_rank_mask, source)) {
+    if (!is_rank_alive<ENABLE_RANK_MASK>(p, source)) {
       reject_masked_source(p, top_k, token, chunk, source, item % ids_row_vectors);
       continue;
     }
@@ -907,7 +915,7 @@ __global__ void __launch_bounds__(kNumThreads) moeA2ASentinelCombineKernel(Combi
     if (threadIdx.x == 0) {
       s_landing_set = load_volatile_int(p.round_state + kEpoch) & 1;
       uint64_t mask = p.recv_source_mask[token];
-      if constexpr (ENABLE_RANK_MASK) mask &= p.active_rank_mask;  // never push to a masked rank
+      if constexpr (ENABLE_RANK_MASK) mask &= active_rank_mask(p);  // never push to a masked rank
       s_recv_source_mask = mask;
     }
   }

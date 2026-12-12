@@ -87,34 +87,44 @@ inline bool hasActiveRankMask(Optional<TensorView> const& maskTensor) {
   return maskTensor.has_value();
 }
 
-// Resolve a provided rank-mask tensor into a fixed-width uint64 array. On failure
-// (wrong dtype / device / shape), throw at the Python op boundary rather than launch.
-inline void resolveActiveRankMask(Optional<TensorView> const& maskTensor, int64_t epRank,
-                                  uint64_t (&out)[tl::kRankMaskWords]) {
+// Resolve a provided rank-mask tensor: a CPU mask into a fixed-width uint64 array, a CUDA mask
+// into the returned pointer, which the kernels read as they run (null for a CPU mask). On
+// failure (wrong dtype / device / shape), throw at the Python op boundary rather than launch.
+inline uint64_t const* resolveActiveRankMask(Optional<TensorView> const& maskTensor, int64_t epRank,
+                                             uint64_t (&out)[tl::kRankMaskWords]) {
   TVM_FFI_ICHECK(epRank >= 0 && epRank < tl::kMaxRanks)
       << "epRank must be in the range [0, " << tl::kMaxRanks << ") for active_rank_mask";
   TVM_FFI_ICHECK(hasActiveRankMask(maskTensor)) << "active_rank_mask must be defined";
   TensorView const& t = maskTensor.value();
-  CHECK_CPU(t);
   CHECK_CONTIGUOUS(t);
   CHECK_INPUT_TYPE(t, dl_uint64);
   TVM_FFI_ICHECK_EQ(t.ndim(), 1) << "active_rank_mask must be a 1D tensor";
   TVM_FFI_ICHECK_EQ(t.size(0), tl::kRankMaskWords)
       << "active_rank_mask must have exactly " << tl::kRankMaskWords << " uint64 elements";
   auto const* src = static_cast<uint64_t const*>(t.data_ptr());
+  if (t.device().device_type == kDLCUDA) {
+    int device = -1;
+    TVM_FFI_ICHECK(cudaGetDevice(&device) == cudaSuccess && t.device().device_id == device)
+        << "A CUDA active_rank_mask must be on the current device";
+    // Its words are not known here, so the local rank's bit is not checked.
+    return src;
+  }
+  CHECK_CPU(t);
   for (int w = 0; w < tl::kRankMaskWords; ++w) {
     out[w] = src[w];
   }
   // Local rank's bit must be set; otherwise the kernel would be running on a "dead" rank.
   TVM_FFI_ICHECK((out[epRank >> 6] >> (epRank & 63)) & 1ULL)
       << "active_rank_mask must mark the local ep_rank (" << epRank << ") as active";
+  return nullptr;
 }
 
 void resolveRankMask(bool enableRankMask, Optional<TensorView> const& activeRankMask,
-                     int64_t epRank, bool& enabledOut, uint64_t (&maskOut)[tl::kRankMaskWords]) {
+                     int64_t epRank, bool& enabledOut, uint64_t (&maskOut)[tl::kRankMaskWords],
+                     uint64_t const*& deviceMaskOut) {
   enabledOut = enableRankMask;
   if (enableRankMask) {
-    resolveActiveRankMask(activeRankMask, epRank, maskOut);
+    deviceMaskOut = resolveActiveRankMask(activeRankMask, epRank, maskOut);
   } else {
     TVM_FFI_ICHECK(!hasActiveRankMask(activeRankMask))
         << "active_rank_mask requires enable_rank_mask=True";
@@ -659,13 +669,15 @@ uint8_t* setSentinelWorkspace(Params& params, TensorView workspace,
   return rankWorkspace;
 }
 
-// The active-rank mask of a sentinel step: one word, since it has at most 64 ranks.
-uint64_t sentinelActiveRankMask(bool enableRankMask, Optional<TensorView> const& activeRankMask,
-                                int64_t epRank) {
+// Sets the active-rank mask of a sentinel step's kernels: one word, since it has at most 64 ranks.
+template <typename Params>
+void setSentinelRankMask(Params& params, bool enableRankMask,
+                         Optional<TensorView> const& activeRankMask, int64_t epRank) {
   bool enabled = false;
   uint64_t mask[tl::kRankMaskWords] = {~uint64_t{0}, ~uint64_t{0}, ~uint64_t{0}, ~uint64_t{0}};
-  resolveRankMask(enableRankMask, activeRankMask, epRank, enabled, mask);
-  return mask[0];
+  resolveRankMask(enableRankMask, activeRankMask, epRank, enabled, mask,
+                  params.active_rank_mask_device);
+  params.active_rank_mask = mask[0];
 }
 
 // A sentinel dispatch. inputPayloads = hidden states, [scales,] expert ids, [weights] (the expert
@@ -742,7 +754,7 @@ void sentinelDispatch(TensorView tokenSelectedExperts, Array<Tensor> const& inpu
   params.wire_scale_vectors = static_cast<int>(row.wireScale / 16);
   params.blocks_per_token = static_cast<int>(sentinelDispatchBlocksPerToken(row));
   params.invalid_expert_id = static_cast<int32_t>(invalidExpertId);
-  params.active_rank_mask = sentinelActiveRankMask(enableRankMask, activeRankMask, epRank);
+  setSentinelRankMask(params, enableRankMask, activeRankMask, epRank);
   params.timeout_cycles = timeoutCycles(timeoutSec);
 
   int const payloadKind = payloadFormat == sentinel::kBf16    ? sentinel::kKindBf16
@@ -778,7 +790,7 @@ void sentinelCombine(TensorView payload, int64_t localNumTokens, TensorView work
   params.row_vectors = static_cast<int>(hiddenSize / 8);
   params.blocks_per_token =
       (params.row_vectors + sentinel::kNumThreads - 1) / sentinel::kNumThreads;
-  params.active_rank_mask = sentinelActiveRankMask(enableRankMask, activeRankMask, epRank);
+  setSentinelRankMask(params, enableRankMask, activeRankMask, epRank);
   params.timeout_cycles = timeoutCycles(timeoutSec);
 
   sentinel::moe_a2a_sentinel_combine_launch(params, enableRankMask, enablePdl,
@@ -1051,7 +1063,7 @@ Tuple<Array<int64_t>, int64_t, int64_t> moeA2ADispatchOp(
   // Resolve the optional active-rank mask. Default (no mask) = all bits set, which
   // exactly reproduces the pre-fault-tolerance kernel behavior.
   resolveRankMask(enableRankMask, activeRankMask, epRank, params.enable_rank_mask,
-                  params.active_rank_mask);
+                  params.active_rank_mask, params.active_rank_mask_device);
 
   params.stream = get_current_stream();
   params.timeout_cycles = timeoutCycles(timeoutSec);
@@ -1257,7 +1269,7 @@ void moeA2ACombineOp(TensorView payload, int64_t localNumTokens, TensorView work
 
   // Resolve the optional active-rank mask. Default (no mask) = all bits set.
   resolveRankMask(enableRankMask, activeRankMask, epRank, params.enable_rank_mask,
-                  params.active_rank_mask);
+                  params.active_rank_mask, params.active_rank_mask_device);
 
   // Resolve the complete payload plan once. Prepare always launches at least one block to
   // advance flag_val, but prepare_num_tokens=0 performs no payload work.

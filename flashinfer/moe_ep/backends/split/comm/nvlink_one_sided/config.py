@@ -40,7 +40,10 @@ class NVLinkOneSidedConfig:
     ``extra_payload_bytes_per_token`` reserves room for anything else sent per
     token. ``eplb_stats_num_experts`` enables all-gathering EPLB statistics of
     that many experts during dispatch. ``enable_rank_mask`` compiles in
-    rank-mask support for ``active_rank_mask``. ``use_low_precision_combine``
+    rank-mask support for ``active_rank_mask``, which every step must then
+    pass: a CPU mask, fixed when the step is launched and refused under CUDA
+    graph capture, or a CUDA mask, read when the kernels run and on every
+    replay of a captured graph. ``use_low_precision_combine``
     sends combine payloads as FP8. ``comm_backend`` exchanges the MNNVL memory
     handles and defaults to torch.distributed over the bootstrap process group.
 

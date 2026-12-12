@@ -228,9 +228,10 @@ __device__ __forceinline__ int compute_target_rank_id(int expert_id, int base, i
 // Test bit `rank` in a kRankMaskWords-wide little-endian uint64 bitmask.
 // Word 0 covers ranks 0..63, word 1 covers ranks 64..127, etc.
 // `rank >> 6` and `rank & 63` divide / modulo by 64.
-__device__ __forceinline__ bool is_rank_active(uint64_t const* mask, int rank)
+__device__ __forceinline__ bool is_rank_active(RankMask const& mask, int rank)
 {
-    return (mask[rank >> 6] >> (rank & 63)) & 1ULL;
+    uint64_t const* words = mask.device_words != nullptr ? mask.device_words : mask.words;
+    return (words[rank >> 6] >> (rank & 63)) & 1ULL;
 }
 
 // Each A2A round uses two consecutive flag values: 2N + 1 for dispatch and
@@ -1211,8 +1212,9 @@ void moe_a2a_dispatch_launch(MoeA2ADispatchParams const& params)
     // Copy active-rank bitmask into the kernel pointers struct
     for (int w = 0; w < kRankMaskWords; ++w)
     {
-        kernel_ptrs.active_rank_mask[w] = params.active_rank_mask[w];
+        kernel_ptrs.active_rank_mask.words[w] = params.active_rank_mask[w];
     }
+    kernel_ptrs.active_rank_mask.device_words = params.active_rank_mask_device;
 
     int grid_size = params.local_num_tokens;
     if (grid_size == 0)
@@ -1953,7 +1955,8 @@ void moe_a2a_cft_combine_push_launch(MoeA2ACombineParams const& params)
         peer_info.completion_flags[i] = params.completion_flags[i];
     }
     for (int w = 0; w < kRankMaskWords; ++w)
-        peer_info.active_rank_mask[w] = params.active_rank_mask[w];
+        peer_info.active_rank_mask.words[w] = params.active_rank_mask[w];
+    peer_info.active_rank_mask.device_words = params.active_rank_mask_device;
 
     // Push parallelism is env-overridable for tuning:
     //   TRTLLM_NVLINK_ONE_SIDED_A2A_CFT_PUSH_WARPS           : warps per block (default kCombinePushWarpsPerBlock)
@@ -2079,8 +2082,9 @@ void moe_a2a_combine_launch(MoeA2ACombineParams const& params)
         kp.timeout_cycles = params.timeout_cycles;
         for (int w = 0; w < kRankMaskWords; ++w)
         {
-            kp.active_rank_mask[w] = params.active_rank_mask[w];
+            kp.active_rank_mask.words[w] = params.active_rank_mask[w];
         }
+        kp.active_rank_mask.device_words = params.active_rank_mask_device;
 
         // A source rank's pushed tokens occupy one runtime-packed slice in the local inbox.
         int64_t const peer_stride = static_cast<int64_t>(params.max_tokens_per_rank) * params.wire_bytes_per_token;
@@ -2140,8 +2144,9 @@ void moe_a2a_combine_launch(MoeA2ACombineParams const& params)
     // Copy active-rank bitmask into the kernel pointers struct
     for (int w = 0; w < kRankMaskWords; ++w)
     {
-        kernel_ptrs.active_rank_mask[w] = params.active_rank_mask[w];
+        kernel_ptrs.active_rank_mask.words[w] = params.active_rank_mask[w];
     }
+    kernel_ptrs.active_rank_mask.device_words = params.active_rank_mask_device;
 
     SWITCH_BOOL(params.enable_rank_mask, ENABLE_RANK_MASK, {
         SWITCH_DTYPE(params.dtype, T, {
