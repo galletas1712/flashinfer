@@ -355,7 +355,8 @@ class NVLinkOneSidedAlltoAll(MoEEpCommunication):
         return nvlink_platform_supported()
 
     def active_rank_mask(self, active_ranks: Sequence[int]) -> "torch.Tensor":
-        """CPU ``uint64`` bitmask of ``active_ranks`` for ``active_rank_mask``."""
+        """CPU ``uint64`` bitmask of ``active_ranks`` for ``active_rank_mask``;
+        move it to the GPU with ``.cuda()`` for a mask read at run time."""
         import torch
 
         mask = 0
@@ -470,11 +471,14 @@ class NVLinkOneSidedAlltoAll(MoEEpCommunication):
             if active_rank_mask is not None:
                 raise ValueError("active_rank_mask requires enable_rank_mask=True")
             return
-        if torch.cuda.is_current_stream_capturing():
+        # The kernels read a CUDA mask when they run, a CPU mask at launch.
+        if (
+            active_rank_mask is None or not active_rank_mask.is_cuda
+        ) and torch.cuda.is_current_stream_capturing():
             raise RuntimeError(
-                "NVLinkOneSidedAlltoAll with enable_rank_mask=True cannot be "
-                "captured into a CUDA graph: the active-rank mask is fixed at "
-                "capture time."
+                "NVLinkOneSidedAlltoAll with enable_rank_mask=True can be "
+                "captured into a CUDA graph only with a CUDA active_rank_mask: "
+                "a CPU mask is fixed at capture time."
             )
 
     def dispatch(
@@ -490,9 +494,14 @@ class NVLinkOneSidedAlltoAll(MoEEpCommunication):
     ) -> MoEEpDispatchResult:
         """See :meth:`MoEEpCommunication.dispatch`.
 
-        ``active_rank_mask`` is a CPU ``uint64`` mask from
+        ``active_rank_mask`` is a ``uint64`` mask from
         :meth:`active_rank_mask`; tokens routed to a masked-off rank are
-        dropped. Requires ``enable_rank_mask=True``.
+        dropped. Requires ``enable_rank_mask=True``. A CPU mask is read when
+        the step is launched and cannot be captured into a CUDA graph. A CUDA
+        mask (``active_rank_mask(...).cuda()``) is read when the kernels run,
+        also on every replay of a captured graph: the caller keeps the tensor
+        alive, may rewrite it in place between steps, and must keep the local
+        rank's bit set, which is not checked.
 
         A step takes the sentinel protocol only if its
         ``runtime_max_tokens_per_rank`` (the capacity when ``None``) is at most
@@ -626,7 +635,8 @@ class NVLinkOneSidedAlltoAll(MoEEpCommunication):
     ) -> "torch.Tensor":
         """See :meth:`MoEEpCommunication.combine`.
 
-        ``active_rank_mask`` must match the mask passed to :meth:`dispatch`.
+        ``active_rank_mask`` must match the mask passed to :meth:`dispatch`;
+        a CUDA mask must not change in between.
         """
         import torch
 

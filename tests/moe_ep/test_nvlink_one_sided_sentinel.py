@@ -982,9 +982,10 @@ def test_protocol_switching(group):
 
 
 @multi_rank
+@pytest.mark.parametrize("mask_device", ("cpu", "cuda"))
 @pytest.mark.parametrize("fmt", ("bf16", "nvfp4"))
 @collective
-def test_rank_mask(group, fmt):
+def test_rank_mask(group, fmt, mask_device):
     """A masked rank takes no part; the others match the fence protocol."""
     if group.world < 3:
         pytest.skip("needs at least 3 ranks")
@@ -992,6 +993,7 @@ def test_rank_mask(group, fmt):
     sentinel, fence = _pair(fmt, 8, num_experts, 2048, 16, enable_rank_mask=True)
     dead = group.world - 1
     mask = sentinel.active_rank_mask([r for r in range(group.world) if r != dead])
+    mask = mask.to(mask_device)
     failures = []
     for seed in (600, 601, 602):
         if group.rank == dead:
@@ -1086,6 +1088,58 @@ def test_cuda_graph_replay(group, fmt):
         refill(10 * replay)
         graph.replay()
         references = run(fence)
+        torch.cuda.synchronize()
+        for i, (got, ref) in enumerate(zip(outputs, references, strict=True)):
+            if not torch.equal(got.view(torch.int16), ref.view(torch.int16)):
+                failures.append(
+                    f"replay {replay} step {i} (T {tokens[i]}): combine differs"
+                )
+    return failures
+
+
+@multi_rank
+@pytest.mark.parametrize("fmt", ("bf16", "mxfp8"))
+@collective
+def test_cuda_graph_replay_follows_device_rank_mask(group, fmt):
+    """A sequence captured with a CUDA rank mask and replayed after the mask is
+    rewritten in place, against the same steps run eagerly on the fence
+    instance with the equal CPU mask."""
+    if group.world < 3:
+        pytest.skip("needs at least 3 ranks")
+    num_experts = 32 * group.world
+    sentinel, fence = _pair(
+        fmt,
+        8,
+        num_experts,
+        2048,
+        24,
+        sync_protocol="auto",
+        auto_sentinel_max_tokens=12,
+        enable_rank_mask=True,
+    )
+    seeds, tokens = (800, 801), (12, 20)  # a sentinel step and a fence step
+    static, refill = _graph_rounds(sentinel, fmt, seeds, tokens)
+    dead = group.world - 1
+    everyone = sentinel.active_rank_mask(range(group.world))
+    alive = sentinel.active_rank_mask([r for r in range(group.world) if r != dead])
+    device_mask = everyone.cuda()
+
+    def run(comm, mask):
+        return [_step(comm, inputs, t, mask)[1] for t, inputs in static]
+
+    run(sentinel, device_mask)  # warm up, as captures require
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        outputs = run(sentinel, device_mask)
+    failures = []
+    for replay, mask in enumerate((everyone, alive)):
+        if mask is alive and group.rank == dead:
+            continue  # masked by the others: it takes no part
+        refill(10 * replay)
+        device_mask.copy_(mask)
+        graph.replay()
+        references = run(fence, mask)
         torch.cuda.synchronize()
         for i, (got, ref) in enumerate(zip(outputs, references, strict=True)):
             if not torch.equal(got.view(torch.int16), ref.view(torch.int16)):

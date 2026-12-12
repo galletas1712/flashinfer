@@ -33,6 +33,14 @@ static constexpr int kRankMaskWords = 4; // uint64 words to hold the active-rank
                                          // (kRankMaskWords * 64 must be >= kMaxRanks)
 static_assert(kRankMaskWords * 64 >= kMaxRanks, "active_rank_mask too small for kMaxRanks");
 
+// Active-rank bitmask of a kernel: `words` passed by value, or, when `device_words` is set,
+// kRankMaskWords words of device memory that the kernel reads as it runs.
+struct RankMask
+{
+    uint64_t words[kRankMaskWords];
+    uint64_t const* device_words;
+};
+
 // CFT counted write counter stride: 256B per counter to avoid L2 XBAR port camping
 // when concurrent counters update. See NCCL CFT perf study (CST tracking structure).
 static constexpr size_t kCftCounterStride = 256;
@@ -49,7 +57,7 @@ struct CftCombinePeerInfo
 {
     uint32_t ids[kMaxRanks];
     uint32_t* completion_flags[kMaxRanks];
-    uint64_t active_rank_mask[kRankMaskWords];
+    RankMask active_rank_mask;
 };
 
 // Nominal clock64 rate used to convert timeout seconds to SM cycles.
@@ -119,8 +127,9 @@ struct DispatchKernelPointers
     // Active-rank bitmask: bit i set => rank i is alive and participates in this collective.
     // Word w covers ranks 64*w..64*w+63 for w in [0, kRankMaskWords). Tokens routed to a masked
     // rank are dropped (topk_*[k] = -1); flag writes/waits to/from masked peers are skipped.
-    // The local rank's own bit must always be set; this is checked at launch time.
-    uint64_t active_rank_mask[kRankMaskWords];
+    // The local rank's own bit must always be set; this is checked at launch time for words
+    // passed by value.
+    RankMask active_rank_mask;
 
     // Host-selected wait budget in clock64() cycles.
     int64_t timeout_cycles{kDefaultTimeoutCycles};
@@ -150,7 +159,7 @@ struct CombineKernelPointers
     int combine_counter_ep_stride = 0;  // STABLE static stride (maxNumTokens) for counter/baseline slot indexing
     // Active-rank bitmask: see DispatchKernelPointers::active_rank_mask. Combine skips
     // completion flag writes/waits to/from inactive peers.
-    uint64_t active_rank_mask[kRankMaskWords];
+    RankMask active_rank_mask;
 
     // Host-selected wait budget in clock64() cycles.
     int64_t timeout_cycles{kDefaultTimeoutCycles};
@@ -220,9 +229,13 @@ struct MoeA2ADispatchParams
 
     // Active-rank bitmask: see DispatchKernelPointers::active_rank_mask. Used only when
     // enable_rank_mask is true; defaults to all-ones for backwards-compatible behavior.
-    // The mask is copied by value into kernel arguments. Rank-mask mode must reject
-    // CUDA graph replay until generation-scoped invalidation and recapture are available.
+    // The mask is copied by value into kernel arguments, so a CUDA graph replays the mask it
+    // was captured with.
     uint64_t active_rank_mask[kRankMaskWords] = {~uint64_t{0}, ~uint64_t{0}, ~uint64_t{0}, ~uint64_t{0}};
+
+    // When set, the kernels read the mask from these kRankMaskWords words of device memory as
+    // they run, also when a CUDA graph replays them, and ignore active_rank_mask.
+    uint64_t const* active_rank_mask_device{nullptr};
 
     // Host-selected wait budget in clock64() cycles.
     int64_t timeout_cycles{kDefaultTimeoutCycles};
@@ -304,9 +317,13 @@ struct MoeA2ACombineParams
 
     // Active-rank bitmask: see DispatchKernelPointers::active_rank_mask. Used only when
     // enable_rank_mask is true; defaults to all-ones for backwards-compatible behavior.
-    // The mask is copied by value into kernel arguments. Rank-mask mode must reject
-    // CUDA graph replay until generation-scoped invalidation and recapture are available.
+    // The mask is copied by value into kernel arguments, so a CUDA graph replays the mask it
+    // was captured with.
     uint64_t active_rank_mask[kRankMaskWords] = {~uint64_t{0}, ~uint64_t{0}, ~uint64_t{0}, ~uint64_t{0}};
+
+    // When set, the kernels read the mask from these kRankMaskWords words of device memory as
+    // they run, also when a CUDA graph replays them, and ignore active_rank_mask.
+    uint64_t const* active_rank_mask_device{nullptr};
 
     // Host-selected wait budget in clock64() cycles.
     int64_t timeout_cycles{kDefaultTimeoutCycles};

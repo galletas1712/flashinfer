@@ -713,7 +713,8 @@ def test_split_layer_dispatches_runtime_max_tokens_per_rank(backend):
 
 
 @pytest.mark.gpu_2
-def test_nvlink_one_sided_low_precision_eplb_and_rank_mask():
+@pytest.mark.parametrize("mask_device", ["cpu", "cuda"])
+def test_nvlink_one_sided_low_precision_eplb_and_rank_mask(mask_device):
     """FP8 combine, EPLB statistics and an all-active rank mask in one round."""
     import torch
     import torch.distributed as dist
@@ -751,7 +752,7 @@ def test_nvlink_one_sided_low_precision_eplb_and_rank_mask():
     )
     try:
         stats_base = torch.arange(num_experts, dtype=torch.int32, device="cuda")
-        mask = comm.active_rank_mask(range(world_size))
+        mask = comm.active_rank_mask(range(world_size)).to(mask_device)
         received = comm.dispatch(
             x,
             topk_ids,
